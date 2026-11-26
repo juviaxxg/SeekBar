@@ -6,7 +6,7 @@ import subprocess
 import time
 import unicodedata
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -14,6 +14,7 @@ from pathlib import Path
 class Result:
     path: str
     kind: str
+    aliases: tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def name(self):
@@ -47,14 +48,15 @@ def matches_scope(result, scope):
     return scope == "all" or result.kind == scope
 
 
-def discover_apps():
+def discover_apps(name_aliases=None):
     roots = ("/Applications", "/System/Applications", "/System/Library/CoreServices/Applications", "~/Applications")
     for root in roots:
         for folder, children, _ in os.walk(os.path.expanduser(root)):
             for child in list(children):
                 if child.lower().endswith(".app"):
                     children.remove(child)
-                    yield Result(os.path.join(folder, child), "app")
+                    path = os.path.join(folder, child)
+                    yield Result(path, "app", name_aliases(path) if name_aliases else ())
                 elif child.startswith(".") or Path(folder).relative_to(os.path.expanduser(root)).parts:
                     children.remove(child)
 
@@ -228,7 +230,7 @@ def search(query, scope, root, apps, preferred, recent, limit=80, *, local_roots
     for result in candidates.values():
         if not matches_scope(result, scope):
             continue
-        score = name_score(clean_query, result.name)
+        score = max(name_score(clean_query, name) for name in (result.name, *result.aliases))
         if score and exact_name(clean_query, result):
             score = max(112, score)
         if score:

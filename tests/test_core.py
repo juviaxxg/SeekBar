@@ -55,6 +55,17 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(search('vsc', 'app', None, [app], [], []), [app])
         self.assertGreater(name_score('cafe', 'Café'), name_score('cafe', 'c a f e'))
 
+    def test_search_apps_by_localized_name_and_bundle_name(self):
+        app = Result('/Applications/DingTalk.app', 'app', ('钉钉', '釘釘'))
+        recent = Result(app.path, 'app')
+        with patch('seekbar.search.spotlight_paths', return_value=[]):
+            for scope in ('app', 'all'):
+                for query in ('钉钉', '釘釘', 'DingTalk', 'dingt'):
+                    with self.subTest(scope=scope, query=query):
+                        self.assertEqual(search(query, scope, None, [app], [], [recent]), [app])
+            self.assertEqual(search('', 'all', None, [app], [], [recent]), [recent])
+            self.assertEqual(search('钉钉', 'file', None, [app], [], [recent]), [])
+
     def test_extension_and_scope(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -10,7 +10,7 @@ import ApplicationServices as AX
 import CoreFoundation as CF
 import Quartz as Q
 import objc
-from Foundation import NSObject, NSTimer, NSURL, NSUserDefaults
+from Foundation import NSBundle, NSDictionary, NSLocale, NSObject, NSTimer, NSURL, NSUserDefaults
 
 from seekbar.hotkey import DoubleCommand
 from seekbar.quickfolders import FolderPanel, FolderStrip, brand_icon, focused_target
@@ -894,11 +894,45 @@ class Controller(NSObject):
         self.after(0.8, click_recent)
 
 
+def app_name_aliases(path, language_preferences):
+    bundle = NSBundle.bundleWithPath_(path)
+    if bundle is None:
+        return ()
+
+    localizations = bundle.localizations()
+    languages = dict.fromkeys(
+        language
+        for preferences in language_preferences
+        for language in NSBundle.preferredLocalizationsFromArray_forPreferences_(localizations, preferences)
+    )
+    info = [bundle.infoDictionary() or {}]
+    table_path = bundle.pathForResource_ofType_("InfoPlist", "loctable")
+    table = NSDictionary.dictionaryWithContentsOfFile_(table_path) if table_path else None
+    for language in languages:
+        strings = bundle.pathForResource_ofType_inDirectory_forLocalization_("InfoPlist", "strings", None, language)
+        if strings:
+            info.append(NSDictionary.dictionaryWithContentsOfFile_(strings) or {})
+        if table:
+            info.append(table.get(language) or {})
+
+    return tuple(dict.fromkeys(
+        name for names in info for key in ("CFBundleDisplayName", "CFBundleName")
+        if isinstance(name := names.get(key), str) and name
+    ))
+
+
 def run_search(query, scope, root, favorites, recent):
     with objc.autorelease_pool():
         inaccessible = set()
+        name_aliases = None
+        if query.strip() and scope in ("all", "app"):
+            languages = (NSLocale.preferredLanguages(), ("zh-Hans",), ("zh-Hant",))
+
+            def name_aliases(path):
+                return app_name_aliases(path, languages)
+
         results = search(
-            query, scope, root, list(discover_apps()),
+            query, scope, root, list(discover_apps(name_aliases)),
             [classify(path) for path in favorites if os.path.isdir(path)],
             [classify(path) for path in recent if os.path.exists(path)],
             local_roots=[os.path.expanduser("~/" + name) for name, _ in FOLDER_ACCESS],
