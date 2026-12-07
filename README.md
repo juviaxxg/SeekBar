@@ -5,6 +5,10 @@
 <h1 align="center">寻径（SeekBar）</h1>
 
 <p align="center">
+  <strong>简体中文</strong> · <a href="README_en.md">English</a>
+</p>
+
+<p align="center">
   轻量级 macOS 快速搜索与窗口目录直达工具<br />
   双击 <code>⌘</code> 秒搜应用与文件，在访达和打开／存储窗口中一键切换目录
 </p>
