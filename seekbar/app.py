@@ -9,19 +9,48 @@ import AppKit as A
 import ApplicationServices as AX
 import CoreFoundation as CF
 import Quartz as Q
+import ServiceManagement as SM
 import objc
 from Foundation import NSBundle, NSDictionary, NSLocale, NSObject, NSTimer, NSURL, NSUserDefaults
 
 from seekbar.hotkey import DoubleCommand
-from seekbar.quickfolders import FolderPanel, FolderStrip, brand_icon, focused_target
+from seekbar.quickfolders import (
+    SCOPES,
+    SCOPE_NAMES,
+    TYPE_NAMES,
+    FolderPanel,
+    FolderStrip,
+    brand_icon,
+    focused_target,
+)
 from seekbar.search import classify, discover_apps, is_navigable_folder, search
 
 
-SCOPES = ("all", "app", "folder", "file")
-SCOPE_NAMES = ("全部", "应用", "文件夹", "文件")
-TYPE_NAMES = {"app": "应用", "folder": "文件夹", "file": "文件"}
 APP_NAME = "寻径"
 FOLDER_ACCESS = (("Desktop", "桌面"), ("Documents", "文稿"), ("Downloads", "下载"))
+
+
+def status_icon():
+    def draw(_rect):
+        A.NSColor.blackColor().setStroke()
+        outline = A.NSBezierPath.bezierPath()
+        outline.setLineWidth_(1.5)
+        outline.setLineCapStyle_(A.NSRoundLineCapStyle)
+        outline.setLineJoinStyle_(A.NSRoundLineJoinStyle)
+
+        outline.moveToPoint_(A.NSMakePoint(10, 15.5))
+        for x, y in ((2.5, 15.5), (2.5, 3.5), (7.5, 3.5), (9.5, 5.5), (18.5, 5.5), (18.5, 9)):
+            outline.lineToPoint_(A.NSMakePoint(x, y))
+
+        outline.appendBezierPathWithOvalInRect_(A.NSMakeRect(11.5, 9.5, 6, 6))
+        outline.moveToPoint_(A.NSMakePoint(16.6, 14.6))
+        outline.lineToPoint_(A.NSMakePoint(19.5, 17.5))
+        outline.stroke()
+        return True
+
+    image = A.NSImage.imageWithSize_flipped_drawingHandler_(A.NSMakeSize(22, 20), True, draw)
+    image.setTemplate_(True)
+    return image
 
 
 class Preferences:
@@ -84,6 +113,18 @@ class SearchWindow(A.NSWindow):
             return
         objc.super(SearchWindow, self).sendEvent_(event)
 
+    def copy_(self, sender):
+        if self.owner:
+            self.owner.copySelection_(sender)
+
+    def paste_(self, sender):
+        if not self.owner:
+            return
+        self.makeFirstResponder_(self.owner.search_field)
+        editor = self.owner.search_field.currentEditor()
+        if editor is not None:
+            editor.paste_(sender)
+
     def acceptsPreviewPanelControl_(self, _panel):
         return True
 
@@ -112,6 +153,9 @@ class Controller(NSObject):
         self.ui_check = "--ui-self-test" in sys.argv
         self.test_domain = f"local.seekbar.test.{os.getpid()}" if self.ui_check else None
         self.prefs = Preferences(self.test_domain)
+        self.login_service = None
+        if getattr(sys, "frozen", False) and hasattr(SM, "SMAppService"):
+            self.login_service = SM.SMAppService.mainAppService()
         self.tap = self.tap_source = None
         self.hotkey_ready = False
         self.recognizer = DoubleCommand()
@@ -163,6 +207,8 @@ class Controller(NSObject):
     def applicationDidBecomeActive_(self, _notice):
         if not self.ui_check and hasattr(self, "hotkey_enable_button"):
             self.start_hotkey()
+        if hasattr(self, "login_item_button"):
+            self.refresh_login_item_button()
 
     def applicationDidResignActive_(self, _notice):
         setup_visible = self.permissions_window and self.permissions_window.isVisible()
@@ -299,9 +345,13 @@ class Controller(NSObject):
         scroll.setDocumentView_(self.table)
         view.addSubview_(scroll)
         self.footer = A.NSTextField.labelWithString_("")
-        self.footer.setFrame_(A.NSMakeRect(22, 15, 532, 21))
+        self.footer.setFrame_(A.NSMakeRect(22, 15, 398, 21))
         self.footer.setTextColor_(A.NSColor.secondaryLabelColor())
         view.addSubview_(self.footer)
+        self.login_item_button = A.NSButton.buttonWithTitle_target_action_("开启自启动", self, "toggleLoginItem:")
+        self.login_item_button.setFrame_(A.NSMakeRect(425, 13, 130, 26))
+        view.addSubview_(self.login_item_button)
+        self.refresh_login_item_button()
         actions = A.NSButton.buttonWithTitle_target_action_("操作…", self, "showActions:")
         actions.setFrame_(A.NSMakeRect(560, 13, 101, 26))
         view.addSubview_(actions)
@@ -310,20 +360,39 @@ class Controller(NSObject):
     def make_status_item(self):
         self.status = A.NSStatusBar.systemStatusBar().statusItemWithLength_(A.NSVariableStatusItemLength)
         button = self.status.button()
-        button.setImage_(A.NSImage.imageWithSystemSymbolName_accessibilityDescription_("folder.badge.magnifyingglass", APP_NAME))
-        if button.image() is None:
-            button.setTitle_(APP_NAME)
+        button.setImage_(status_icon())
+        button.setImagePosition_(A.NSImageOnly)
+        button.setAccessibilityLabel_(APP_NAME)
         button.setToolTip_("寻径 · 连按两次 Command")
         self.menu = A.NSMenu.alloc().initWithTitle_(APP_NAME)
         self.menu.setDelegate_(self)
         self.menuWillOpen_(self.menu)
         self.status.setMenu_(self.menu)
+        self.make_main_menu()
+
+    @objc.python_method
+    def make_main_menu(self):
         main_menu = A.NSMenu.alloc().init()
-        item = A.NSMenuItem.alloc().init()
-        main_menu.addItem_(item)
+        app_item = A.NSMenuItem.alloc().init()
+        main_menu.addItem_(app_item)
         app_menu = A.NSMenu.alloc().initWithTitle_(APP_NAME)
         self.add_item(app_menu, "退出寻径", "terminate:", "q", A.NSApplication.sharedApplication())
-        main_menu.setSubmenu_forItem_(app_menu, item)
+        main_menu.setSubmenu_forItem_(app_menu, app_item)
+
+        edit_item = A.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("编辑", None, "")
+        main_menu.addItem_(edit_item)
+        edit_menu = A.NSMenu.alloc().initWithTitle_("编辑")
+        edit_menu.addItemWithTitle_action_keyEquivalent_("撤销", "undo:", "z")
+        redo = edit_menu.addItemWithTitle_action_keyEquivalent_("重做", "redo:", "z")
+        redo.setKeyEquivalentModifierMask_(A.NSEventModifierFlagCommand | A.NSEventModifierFlagShift)
+        edit_menu.addItem_(A.NSMenuItem.separatorItem())
+        edit_menu.addItemWithTitle_action_keyEquivalent_("剪切", "cut:", "x")
+        edit_menu.addItemWithTitle_action_keyEquivalent_("拷贝", "copy:", "c")
+        edit_menu.addItemWithTitle_action_keyEquivalent_("粘贴", "paste:", "v")
+        edit_menu.addItemWithTitle_action_keyEquivalent_("全选", "selectAll:", "a")
+        main_menu.setSubmenu_forItem_(edit_menu, edit_item)
+
+        self.edit_menu = edit_menu
         A.NSApplication.sharedApplication().setMainMenu_(main_menu)
 
     @objc.python_method
@@ -365,8 +434,67 @@ class Controller(NSObject):
         if not self.hotkey_ready:
             self.add_item(menu, "启用双击 Command（输入监控）…", "requestInput:")
         self.add_item(menu, "权限设置…", "showPermissions:")
+        self.add_login_item(menu)
         menu.addItem_(A.NSMenuItem.separatorItem())
         self.add_item(menu, "退出寻径", "terminate:", "q", A.NSApplication.sharedApplication())
+
+    @objc.python_method
+    def refresh_login_item_button(self):
+        button = self.login_item_button
+        if self.login_service is None:
+            button.setEnabled_(False)
+            button.setToolTip_("请安装寻径，并使用 macOS 13 或更新版本")
+            return
+
+        status = self.login_service.status()
+        button.setEnabled_(True)
+        if status == SM.SMAppServiceStatusRequiresApproval:
+            button.setTitle_("允许自启动…")
+            button.setAction_("openLoginItemSettings:")
+            button.setToolTip_("打开 macOS 登录项设置，允许寻径在登录时启动")
+        else:
+            button.setTitle_("关闭自启动" if status == SM.SMAppServiceStatusEnabled else "开启自启动")
+            button.setAction_("toggleLoginItem:")
+            button.setToolTip_("登录 macOS 时自动打开寻径")
+        return status
+
+    @objc.python_method
+    def add_login_item(self, menu):
+        if self.login_service is None:
+            item = self.add_item(menu, "开机自启动（需安装应用并使用 macOS 13 或更新版本）", None)
+            item.setEnabled_(False)
+            return
+        status = self.login_service.status()
+        if status == SM.SMAppServiceStatusRequiresApproval:
+            item = self.add_item(menu, "开机自启动（等待系统允许）", "toggleLoginItem:")
+            item.setState_(A.NSControlStateValueMixed)
+            self.add_item(menu, "打开系统登录项设置…", "openLoginItemSettings:")
+        else:
+            item = self.add_item(menu, "开机自启动", "toggleLoginItem:")
+            item.setState_(int(status == SM.SMAppServiceStatusEnabled))
+
+    def toggleLoginItem_(self, _sender):
+        service = self.login_service
+        if service is None:
+            return
+        status = service.status()
+        disable = status in (SM.SMAppServiceStatusEnabled, SM.SMAppServiceStatusRequiresApproval)
+        if disable:
+            success, error = service.unregisterAndReturnError_(None)
+        else:
+            success, error = service.registerAndReturnError_(None)
+        if self.refresh_login_item_button() == SM.SMAppServiceStatusRequiresApproval and not disable:
+            self.openLoginItemSettings_(None)
+            return
+        if not success:
+            alert = A.NSAlert.alloc().init()
+            alert.setMessageText_("无法关闭开机自启动" if disable else "无法启用开机自启动")
+            alert.setInformativeText_(error.localizedDescription() if error else "请稍后重试。")
+            A.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+            alert.runModal()
+
+    def openLoginItemSettings_(self, _sender):
+        SM.SMAppService.openSystemSettingsLoginItems()
 
     def showPermissions_(self, _sender):
         if self.permissions_window is None:
@@ -503,6 +631,7 @@ class Controller(NSObject):
         self.segments.setEnabled_(self.strip.context is None)
         self.search_field.setPlaceholderString_("搜索文件夹并跳转" if self.strip.context else "搜索应用、文件或文件夹")
         self.search_field.setStringValue_("")
+        self.refresh_login_item_button()
         app.activateIgnoringOtherApps_(True)
         self.window.makeKeyAndOrderFront_(None)
         self.window.makeFirstResponder_(self.search_field)
@@ -704,6 +833,7 @@ class Controller(NSObject):
         if A.NSWorkspace.sharedWorkspace().openURL_(NSURL.fileURLWithPath_(path)):
             self.remember(path)
             self.close_search(return_focus=False)
+            self.strip.hide()
         else:
             self.notify("无法打开该项目")
 
@@ -832,6 +962,42 @@ class Controller(NSObject):
     def check_native_ui(self):
         if not self.window.isVisible() or not self.results:
             raise RuntimeError("The launcher failed to display initial results")
+        board = A.NSPasteboard.generalPasteboard()
+        saved_clipboard = board.stringForType_(A.NSPasteboardTypeString)
+        try:
+            def send_cmd(char, keycode, flags=A.NSEventModifierFlagCommand):
+                event = A.NSEvent.keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode_(
+                    A.NSEventTypeKeyDown, A.NSMakePoint(0, 0), flags, 0.0,
+                    self.window.windowNumber(), None, char, char.lower(), False, keycode,
+                )
+                A.NSApplication.sharedApplication().sendEvent_(event)
+
+            self.window.makeFirstResponder_(self.table)
+            send_cmd("c", 8)
+            if board.stringForType_(A.NSPasteboardTypeString) != self.results[0].path:
+                raise RuntimeError("Command+C from the result list failed to copy the selected path")
+            self.window.makeFirstResponder_(self.search_field)
+            self.copy("周报粘贴测试")
+            send_cmd("v", 9)
+            if self.search_field.stringValue() != "周报粘贴测试":
+                raise RuntimeError("The search field failed to paste with Command+V")
+            send_cmd("a", 0)
+            board.clearContents()
+            send_cmd("c", 8)
+            if board.stringForType_(A.NSPasteboardTypeString) != "周报粘贴测试":
+                raise RuntimeError("The search field failed to copy with Command+C")
+            send_cmd("x", 7)
+            if self.search_field.stringValue() != "" or board.stringForType_(A.NSPasteboardTypeString) != "周报粘贴测试":
+                raise RuntimeError("The search field failed to cut with Command+X")
+            self.window.makeFirstResponder_(self.table)
+            send_cmd("v", 9)
+            if self.search_field.stringValue() != "周报粘贴测试":
+                raise RuntimeError("Command+V from the result list failed to paste into the search field")
+            self.search_field.setStringValue_("")
+        finally:
+            board.clearContents()
+            if saved_clipboard is not None:
+                board.setString_forType_(saved_clipboard, A.NSPasteboardTypeString)
         with tempfile.TemporaryDirectory() as directory:
             expected = Path(directory) / "开发配置文件" / "开发相关.md"
             expected.parent.mkdir()
@@ -851,8 +1017,12 @@ class Controller(NSObject):
         recent.mkdir()
         result.mkdir()
         alternative.mkdir()
-        application = Path(folders.name) / "测试搜索目录.app"
+        application = Path(folders.name) / "测试搜索目录工具.app"
         application.mkdir()
+        file_parent = result / "二级文件夹" / "三级文件夹"
+        file_parent.mkdir(parents=True)
+        file = file_parent / "测试搜索目录说明.txt"
+        file.touch()
         self.prefs.defaults.setObject_forKey_(str(application), "LastFolder")
         self.prefs.defaults.setObject_forKey_([str(application), str(recent)], "Recent")
         self.prefs.defaults.setObject_forKey_(folders.name, "SearchRoot")
@@ -861,34 +1031,91 @@ class Controller(NSObject):
 
         def click_recent():
             self.strip.update()
-            if not self.strip.panel.isVisible() or self.strip.choice != str(recent):
+            if not self.strip.panel.isVisible() or self.strip.choice != classify(str(recent)):
                 raise RuntimeError("The folder strip failed to show the last folder")
+            if str(application) in menu_results():
+                raise RuntimeError("The folder history contains an application")
             self.strip.row.performClick_(None)
             self.after(0.5, query_folder)
 
         def query_folder():
             if not picker.isVisible() or os.path.realpath(picker.directoryURL().path()) != os.path.realpath(recent):
                 raise RuntimeError("The recent-folder row failed to navigate")
+            start_query()
+            self.after(2.0, check_all)
+
+        def start_query():
             self.strip.update()
             self.strip.field.setStringValue_("测试搜索目录")
             self.strip.search_changed()
+
+        def menu_results():
+            menu = self.strip.choices_menu()
+            return {item.representedObject().path: item for item in menu.itemArray() if item.representedObject()}
+
+        def select_scope(scope):
+            segments = self.strip.segments
+            segments.setSelectedSegment_(SCOPES.index(scope))
+            if not segments.sendAction_to_(segments.action(), segments.target()):
+                raise RuntimeError("The inline search filter failed to send its action")
+
+        def check_all():
+            if set(menu_results()) != {str(result), str(alternative), str(application), str(file)}:
+                raise RuntimeError("The all filter failed to show apps, files, and folders together")
+            select_scope("app")
+            self.after(1.0, check_app)
+
+        def check_app():
+            options = menu_results()
+            if set(options) != {str(application)}:
+                raise RuntimeError("The app filter failed to return only the matching app")
+            check_open(application, lambda: self.strip.chooseMenuResult_(options[str(application)]))
+            select_scope("file")
+            self.after(2.0, check_file)
+
+        def check_file():
+            if set(menu_results()) != {str(file)}:
+                raise RuntimeError("The file filter failed to return only the matching file")
+            check_open(file, lambda: self.strip.row.performClick_(None))
+            if self.strip.parent_button.isHidden():
+                raise RuntimeError("The file result does not show the containing-folder button")
+            self.strip.parent_button.performClick_(None)
+            self.after(0.5, check_file_parent)
+
+        def check_file_parent():
+            if not picker.isVisible() or os.path.realpath(picker.directoryURL().path()) != os.path.realpath(file_parent):
+                raise RuntimeError("The file's containing folder did not open in the same open panel")
+            start_query()
+            select_scope("folder")
             self.after(2.0, click_match)
 
+        def check_open(path, action):
+            opened = []
+            open_path = self.open_path
+            self.open_path = opened.append
+            try:
+                action()
+            finally:
+                self.open_path = open_path
+            if opened != [str(path)]:
+                raise RuntimeError("The folder strip failed to open the selected app or file")
+
         def click_match():
-            if self.strip.choice != str(result):
+            if self.strip.choice != classify(str(result)):
                 raise RuntimeError("The inline folder search failed to show the matching folder")
-            menu = self.strip.choices_menu()
-            options = {str(item.representedObject()): item for item in menu.itemArray()}
+            if not self.strip.parent_button.isHidden():
+                raise RuntimeError("A folder result unexpectedly shows the containing-folder button")
+            options = menu_results()
             if set(options) != {str(result), str(alternative)}:
-                raise RuntimeError("The dropdown failed to show both folders while excluding the app")
-            self.strip.chooseMenuFolder_(options[str(alternative)])
+                raise RuntimeError("The folder filter failed to return only the matching folders")
+            self.strip.chooseMenuResult_(options[str(alternative)])
             self.after(0.5, verify)
 
         def verify():
             if not picker.isVisible() or os.path.realpath(picker.directoryURL().path()) != os.path.realpath(alternative):
                 raise RuntimeError("The alternative dropdown result failed to navigate in the same open panel")
             folders.cleanup()
-            print("Native UI OK: launcher, folder-only history, multiple dropdown results, and alternate folder jump.", flush=True)
+            print("Native UI OK: launcher, inline search filters, file open, containing-folder action and folder jumps.", flush=True)
             A.NSApplication.sharedApplication().terminate_(None)
 
         self.after(0.8, click_recent)

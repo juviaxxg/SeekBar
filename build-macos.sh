@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 python_bin="${SEEKBAR_PYTHON:-python3}"
-app_version="${SEEKBAR_VERSION:-0.1.5}"
+app_version="${SEEKBAR_VERSION:-0.1.11}"
 arch="$(uname -m)"
 signing_dir="$HOME/Library/Application Support/SeekBar Signing"
 keychain="$signing_dir/identity.keychain-db"

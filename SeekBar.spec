@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
 
-version = os.environ.get('SEEKBAR_VERSION', '0.1.5')
+version = os.environ.get('SEEKBAR_VERSION', '0.1.11')
 architecture = os.environ.get('SEEKBAR_ARCH', 'arm64')
 analysis = Analysis(
     ['seekbar/app.py'],

@@ -10,7 +10,7 @@ import Quartz as Q
 import objc
 from Foundation import NSBundle, NSObject, NSOperationQueue, NSURL
 
-from seekbar.search import is_navigable_folder
+from seekbar.search import Result, is_navigable_folder
 
 
 FINDER = "com.apple.finder"
@@ -20,7 +20,11 @@ CANCEL_TITLES = {"cancel", "取消", "キャンセル", "annuler", "abbrechen", 
 WPS_NEW_FOLDER = {"新建文件夹", "new folder"}
 WPS_CLOUD = {"我的云文档", "共享文件夹", "my cloud documents", "shared folders"}
 PANEL_WIDTH = 398
-PANEL_HEIGHT = 82
+PANEL_HEIGHT = 110
+PARENT_BUTTON_WIDTH = 86
+SCOPES = ("all", "app", "folder", "file")
+SCOPE_NAMES = ("全部", "应用", "文件夹", "文件")
+TYPE_NAMES = dict(zip(SCOPES[1:], SCOPE_NAMES[1:]))
 DIALOG_BUTTONS = {
     "open", "save", "choose", "select", "export", "import", "attach",
     "打开", "存储", "保存", "选取", "选择", "导出", "导入", "附加",
@@ -30,14 +34,17 @@ PICKER_CONTROLS = {"AXBrowser", "AXOutline", "AXList", "AXTable", "AXCollection"
 TEXT_CONTROLS = {"AXTextField", "AXComboBox", "AXSearchField", "AXTextArea"}
 
 
-def brand_icon(frame):
+def brand_image():
     path = NSBundle.mainBundle().pathForResource_ofType_("SeekBar", "icns")
     if not path:
         path = str(Path(__file__).resolve().parent.parent / "assets" / "SeekBar.icns")
-    image = A.NSImage.alloc().initWithContentsOfFile_(path)
+    return A.NSImage.alloc().initWithContentsOfFile_(path)
+
+
+def brand_icon(frame):
     view = A.NSImageView.alloc().initWithFrame_(frame)
     view.setImageScaling_(A.NSImageScaleProportionallyDown)
-    view.setImage_(image)
+    view.setImage_(brand_image())
     return view
 
 
@@ -103,6 +110,17 @@ def geometry(element):
     return point.x, point.y, dimensions.width, dimensions.height
 
 
+def go_to_folder_window(target):
+    focused = value(target.app, "AXFocusedWindow")
+    if value(focused, "AXIdentifier") == "GoToWindow":
+        return focused
+    for parent in (focused, target.element):
+        for sheet in (value(parent, "AXSheets") or value(parent, "AXChildren") or ()):
+            if value(sheet, "AXIdentifier") == "GoToWindow":
+                return sheet
+    return None
+
+
 @dataclass
 class Target:
     pid: int
@@ -157,6 +175,14 @@ class FolderSearchPanel(FolderPanel):
     def canBecomeKeyWindow(self):
         return True
 
+    def performKeyEquivalent_(self, event):
+        if objc.super(FolderSearchPanel, self).performKeyEquivalent_(event):
+            return True
+        edit_menu = getattr(getattr(self.owner, "owner", None), "edit_menu", None)
+        if self.isKeyWindow() and not A.NSApplication.sharedApplication().isActive() and edit_menu is not None:
+            return bool(edit_menu.performKeyEquivalent_(event))
+        return False
+
     def sendEvent_(self, event):
         if self.owner and event.type() == A.NSEventTypeKeyDown and self.owner.key_event(event):
             return
@@ -173,6 +199,11 @@ class FolderSearchField(A.NSSearchField):
 
 class FolderButton(A.NSButton):
     def acceptsFirstMouse_(self, event):
+        return True
+
+
+class ScopeControl(A.NSSegmentedControl):
+    def acceptsFirstMouse_(self, _event):
         return True
 
 
@@ -214,28 +245,39 @@ class FolderStrip(NSObject):
         background.layer().setCornerRadius_(10)
         background.layer().setMasksToBounds_(True)
         self.panel.setContentView_(background)
-        background.addSubview_(brand_icon(A.NSMakeRect(10, 48, 23, 23)))
-        self.field = FolderSearchField.alloc().initWithFrame_(A.NSMakeRect(38, 46, PANEL_WIDTH - 48, 27))
-        self.field.setPlaceholderString_("搜索本地文件夹")
-        self.field.setAccessibilityLabel_("搜索本地文件夹")
+        background.addSubview_(brand_icon(A.NSMakeRect(10, 76, 23, 23)))
+        self.field = FolderSearchField.alloc().initWithFrame_(A.NSMakeRect(38, 74, PANEL_WIDTH - 48, 27))
+        self.field.setPlaceholderString_("搜索应用、文件或文件夹")
+        self.field.setAccessibilityLabel_("搜索应用、文件或文件夹")
         self.field.setDelegate_(self)
         background.addSubview_(self.field)
+        self.segments = ScopeControl.segmentedControlWithLabels_trackingMode_target_action_(
+            SCOPE_NAMES, A.NSSegmentSwitchTrackingSelectOne, self, "changeScope:"
+        )
+        self.segments.setFrame_(A.NSMakeRect(11, 42, 246, 24))
+        self.segments.setSelectedSegment_(0)
+        self.segments.setAccessibilityLabel_("搜索类型")
+        background.addSubview_(self.segments)
         self.row = FolderButton.buttonWithTitle_target_action_("", self, "choose:")
         self.row.setFrame_(A.NSMakeRect(11, 9, PANEL_WIDTH - 62, 28))
         self.row.setBordered_(False)
         self.row.setAlignment_(A.NSTextAlignmentLeft)
-        self.row.setImage_(A.NSImage.imageWithSystemSymbolName_accessibilityDescription_("folder", None))
         self.row.setImagePosition_(A.NSImageLeft)
         self.row.cell().setLineBreakMode_(A.NSLineBreakByTruncatingTail)
         background.addSubview_(self.row)
+        self.parent_button = FolderButton.buttonWithTitle_target_action_("所在文件夹", self, "chooseParent:")
+        self.parent_button.setFrame_(A.NSMakeRect(PANEL_WIDTH - 48 - PARENT_BUTTON_WIDTH, 9, PARENT_BUTTON_WIDTH, 28))
+        self.parent_button.setToolTip_("在当前窗口前往文件所在的文件夹（⌘↵）")
+        self.parent_button.setHidden_(True)
+        background.addSubview_(self.parent_button)
         self.dropdown = FolderButton.buttonWithTitle_target_action_("⌄", self, "showChoices:")
         arrow = A.NSImage.imageWithSystemSymbolName_accessibilityDescription_("chevron.down", None)
         if arrow is not None:
             self.dropdown.setImage_(arrow)
             self.dropdown.setImagePosition_(A.NSImageOnly)
         self.dropdown.setFrame_(A.NSMakeRect(PANEL_WIDTH - 43, 9, 33, 28))
-        self.dropdown.setAccessibilityLabel_("更多文件夹")
-        self.dropdown.setToolTip_("选择其他匹配、最近或常用文件夹")
+        self.dropdown.setAccessibilityLabel_("更多搜索结果")
+        self.dropdown.setToolTip_("查看搜索结果或浏览文件夹")
         background.addSubview_(self.dropdown)
         return self
 
@@ -292,12 +334,11 @@ class FolderStrip(NSObject):
         signature = (target.pid, target.frame, recent)
         self.target = target
         if previous is None or (previous.pid, previous.element, previous.kind) != (target.pid, target.element, target.kind):
-            self.generation += 1
             self.field.setStringValue_("")
-            self.results = []
-            self.highlight = 0
-        if not self.field.stringValue().strip():
-            self.set_choice(recent, "上次打开", "暂无最近打开的文件夹")
+            self.segments.setSelectedSegment_(0)
+            self.search_changed()
+        elif signature != self.displayed and self.showing_history():
+            self.show_history(recent)
         if signature == self.displayed and self.panel.isVisible():
             return
         self.displayed = signature
@@ -322,46 +363,80 @@ class FolderStrip(NSObject):
             self.panel.orderFrontRegardless()
 
     @objc.python_method
-    def set_choice(self, path, prefix="", empty="没有匹配的文件夹"):
-        self.choice = path
-        title = " · ".join(item for item in (prefix, self.owner.folder_name(path)) if item) if path else empty
+    def showing_history(self):
+        scope = SCOPES[self.segments.selectedSegment()]
+        return scope in ("all", "folder") and not self.field.stringValue().strip()
+
+    @objc.python_method
+    def show_history(self, path):
+        result = Result(path, "folder") if path else None
+        self.set_choice(result, "上次打开", "暂无最近打开的文件夹")
+
+    @objc.python_method
+    def result_name(self, result):
+        return self.owner.folder_name(result.path) if result.kind == "folder" else result.name
+
+    @objc.python_method
+    def set_choice(self, result, prefix="", empty="没有找到匹配结果"):
+        self.choice = result
+        title, path, icon = empty, None, None
+        if result:
+            title = " · ".join(part for part in (prefix, self.result_name(result)) if part)
+            path = result.path
+            icon = A.NSWorkspace.sharedWorkspace().iconForFile_(path).copy()
+            icon.setSize_(A.NSMakeSize(16, 16))
         self.row.setTitle_(title)
+        self.row.setImage_(icon)
         self.row.setToolTip_(path)
-        self.row.setEnabled_(bool(path))
+        self.row.setEnabled_(result is not None)
+        parent_visible = result is not None and result.kind == "file"
+        self.row.setFrameSize_(A.NSMakeSize(PANEL_WIDTH - 62 - (PARENT_BUTTON_WIDTH if parent_visible else 0), 28))
+        self.parent_button.setHidden_(not parent_visible)
+
+    @objc.python_method
+    def open_result(self, result):
+        if self.target is None or result is None:
+            return
+        if result.kind == "folder":
+            self.jump(self.target, result.path)
+        else:
+            self.owner.open_path(result.path)
 
     def choose_(self, _sender):
-        if self.target and self.choice:
-            self.jump(self.target, self.choice)
+        self.open_result(self.choice)
+
+    def chooseParent_(self, _sender):
+        if self.target is not None and self.choice is not None and self.choice.kind == "file":
+            self.jump(self.target, os.path.dirname(self.choice.path))
 
     @objc.python_method
     def choices_menu(self):
-        menu = A.NSMenu.alloc().initWithTitle_("选择文件夹")
+        menu = A.NSMenu.alloc().initWithTitle_("搜索结果")
         menu.setMinimumWidth_(240)
-        if self.field.stringValue().strip():
-            paths = [result.path for result in self.results]
-        else:
+        results = self.results
+        if self.showing_history():
             prefs = self.owner.prefs
             paths = [prefs.last_folder, *prefs.recent, *prefs.favorites]
-        for path in dict.fromkeys(paths):
-            if not is_navigable_folder(path):
-                continue
+            results = [Result(path, "folder") for path in dict.fromkeys(paths) if is_navigable_folder(path)]
+        for result in results:
+            path = result.path
             parent = os.path.dirname(path)
-            name = self.owner.folder_name(path)
+            name = f"{self.result_name(result)}  ·  {TYPE_NAMES[result.kind]}"
             if parent and parent != path:
                 name += f"  ·  {self.owner.folder_name(parent)}"
-            item = A.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(name, "chooseMenuFolder:", "")
+            item = A.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(name, "chooseMenuResult:", "")
             item.setTarget_(self)
-            item.setRepresentedObject_(path)
+            item.setRepresentedObject_(result)
             item.setToolTip_(path)
             menu.addItem_(item)
-        if self.target and self.target.kind != "local-picker":
+        if self.target and self.target.kind != "local-picker" and SCOPES[self.segments.selectedSegment()] in ("all", "folder"):
             if menu.numberOfItems():
                 menu.addItem_(A.NSMenuItem.separatorItem())
             browse = A.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("浏览其他文件夹…", "browseFolder:", "")
             browse.setTarget_(self)
             menu.addItem_(browse)
         if not menu.numberOfItems():
-            empty = A.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_("暂无可选文件夹", None, "")
+            empty = A.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(self.row.title(), None, "")
             menu.addItem_(empty)
         return menu
 
@@ -370,9 +445,8 @@ class FolderStrip(NSObject):
             menu = self.choices_menu()
             menu.popUpMenuPositioningItem_atLocation_inView_(None, A.NSMakePoint(12, 9), self.panel.contentView())
 
-    def chooseMenuFolder_(self, sender):
-        if self.target:
-            self.jump(self.target, sender.representedObject())
+    def chooseMenuResult_(self, sender):
+        self.open_result(sender.representedObject())
 
     def browseFolder_(self, _sender):
         target = self.target
@@ -394,26 +468,32 @@ class FolderStrip(NSObject):
     def controlTextDidChange_(self, _notice):
         self.search_changed()
 
+    def changeScope_(self, _sender):
+        self.panel.makeKeyWindow()
+        self.panel.makeFirstResponder_(self.field)
+        self.search_changed(0)
+
     @objc.python_method
-    def search_changed(self):
+    def search_changed(self, delay=0.16):
         self.generation += 1
         generation = self.generation
         query = self.field.stringValue().strip()
+        scope = SCOPES[self.segments.selectedSegment()]
         self.results = []
         self.highlight = 0
         if self.pending:
             self.pending.cancel()
-        if not query:
-            self.set_choice(self.owner.prefs.last_folder, "上次打开", "暂无最近打开的文件夹")
+        if self.showing_history():
+            self.show_history(self.owner.prefs.last_folder)
             return
-        self.set_choice(None, empty="正在搜索文件夹…")
-        self.owner.after(0.16, lambda: self.start_search(generation, query))
+        self.set_choice(None, empty="正在搜索…")
+        self.owner.after(delay, lambda: self.start_search(generation, query, scope))
 
     @objc.python_method
-    def start_search(self, generation, query):
+    def start_search(self, generation, query, scope):
         if self.generation != generation or self.target is None:
             return
-        self.pending = self.owner.submit_search(query, "folder")
+        self.pending = self.owner.submit_search(query, scope)
         self.pending.add_done_callback(lambda future: None if future.cancelled() else NSOperationQueue.mainQueue().addOperationWithBlock_(lambda: self.show_results(generation, future)))
 
     @objc.python_method
@@ -424,9 +504,10 @@ class FolderStrip(NSObject):
             results, inaccessible = future.result()
         except (OSError, ValueError):
             results, inaccessible = [], set()
-        self.results = results
+        self.results = [result for result in results if result.kind != "folder" or is_navigable_folder(result.path)]
+        self.pending = None
         self.highlight = 0
-        if not results and inaccessible:
+        if not self.results and inaccessible:
             self.set_choice(None, empty="文件夹访问受限，请检查寻径的权限设置")
         else:
             self.show_match()
@@ -437,21 +518,28 @@ class FolderStrip(NSObject):
             self.set_choice(None)
             return
         match = self.results[self.highlight]
-        position = f"{self.highlight + 1}/{len(self.results)}" if len(self.results) > 1 else ""
-        self.set_choice(match.path, position)
+        prefix = TYPE_NAMES[match.kind]
+        if len(self.results) > 1:
+            prefix = f"{self.highlight + 1}/{len(self.results)} · {prefix}"
+        self.set_choice(match, prefix)
 
     @objc.python_method
     def key_event(self, event):
         flags = A.NSEventModifierFlagCommand | A.NSEventModifierFlagControl | A.NSEventModifierFlagOption | A.NSEventModifierFlagShift
-        if event.modifierFlags() & flags:
-            return False
+        modifiers = event.modifierFlags() & flags
         editor = self.field.currentEditor()
         if editor is not None and editor.hasMarkedText():
             return False
         key = event.keyCode()
+        if modifiers:
+            if modifiers == A.NSEventModifierFlagCommand and key in (36, 76) and self.choice and self.choice.kind == "file":
+                self.chooseParent_(None)
+                return True
+            return False
         if key == 53:
             self.panel.resignKeyWindow()
             self.field.setStringValue_("")
+            self.segments.setSelectedSegment_(0)
             self.search_changed()
         elif key in (125, 126) and self.results:
             direction = 1 if key == 125 else -1
@@ -504,9 +592,9 @@ class FolderStrip(NSObject):
         if target.kind == "wps-dialog":
             self.begin_wps_jump(active, path)
             return
-        old_input = value(target.app, "AXFocusedUIElement")
+        old_input = value(active.app, "AXFocusedUIElement")
         send_key(5, Q.kCGEventFlagMaskCommand | Q.kCGEventFlagMaskShift)
-        self.owner.after(0.12, lambda: self.fill_jump(target, path, old_input, 7))
+        self.owner.after(0.12, lambda: self.fill_jump(active, path, old_input, 10))
 
     @objc.python_method
     def begin_wps_jump(self, target, path):
@@ -577,32 +665,61 @@ class FolderStrip(NSObject):
             self.jump_failed(path)
             return
         field = value(target.app, "AXFocusedUIElement")
-        if field is None or field == old_input or value(field, "AXRole") not in TEXT_CONTROLS:
+        sheet = go_to_folder_window(target)
+        if sheet is not None and value(field, "AXIdentifier") != "PathTextField":
+            field = next((item for item in descendants(sheet, max_depth=3) if value(item, "AXIdentifier") == "PathTextField"), None)
+            if field is not None:
+                AX.AXUIElementSetAttributeValue(field, "AXFocused", True)
+            field = value(target.app, "AXFocusedUIElement")
+        native_field = value(field, "AXIdentifier") == "PathTextField"
+        native_dialog = value(target.element, "AXIdentifier") in ("open-panel", "save-panel")
+        ready = native_field or (
+            sheet is None and not native_dialog and field != old_input and value(field, "AXRole") in TEXT_CONTROLS
+        )
+        if not ready:
             if attempts:
                 self.owner.after(0.12, lambda: self.fill_jump(target, path, old_input, attempts - 1))
             else:
                 self.jump_failed(path)
             return
-        send_key(0, Q.kCGEventFlagMaskCommand)
-        for start in range(0, len(path), 10):
-            send_key(0, text=path[start:start + 10])
-        self.owner.after(0.30, lambda: self.finish_jump(target, path, field))
+        directory = os.path.join(path, "") if native_field else path
+        if not native_field or AX.AXUIElementSetAttributeValue(field, "AXValue", directory) != AX.kAXErrorSuccess:
+            send_key(0, Q.kCGEventFlagMaskCommand)
+            for start in range(0, len(directory), 10):
+                send_key(0, text=directory[start:start + 10])
+        self.owner.after(0.35, lambda: self.finish_jump(target, path, field, 4))
 
     @objc.python_method
-    def finish_jump(self, target, path, field):
+    def finish_jump(self, target, path, field, attempts):
         current = A.NSWorkspace.sharedWorkspace().frontmostApplication()
-        entered = value(field, "AXValue")
-        still_focused = value(target.app, "AXFocusedUIElement") == field
-        matched = isinstance(entered, str) and unicodedata.normalize("NFC", os.path.normpath(entered)) == unicodedata.normalize("NFC", os.path.normpath(path))
-        if current is None or current.processIdentifier() != target.pid or not still_focused or not matched:
+        if current is None or current.processIdentifier() != target.pid or value(target.app, "AXFocusedUIElement") != field:
             self.jump_failed(path)
             return
+        entered = value(field, "AXValue")
+        matched = isinstance(entered, str) and unicodedata.normalize("NFC", os.path.normpath(entered)) == unicodedata.normalize("NFC", os.path.normpath(path))
+        if not matched:
+            if attempts:
+                self.owner.after(0.12, lambda: self.finish_jump(target, path, field, attempts - 1))
+            else:
+                self.jump_failed(path)
+            return
         send_key(36)
-        self.owner.after(0.45, lambda: self.verify_jump(target, path, field))
+        self.owner.after(0.25, lambda: self.verify_jump(target, path, field, 6))
 
     @objc.python_method
-    def verify_jump(self, target, path, field):
-        if value(target.app, "AXFocusedUIElement") == field:
+    def verify_jump(self, target, path, field, attempts):
+        current = A.NSWorkspace.sharedWorkspace().frontmostApplication()
+        if current is None or current.processIdentifier() != target.pid:
+            self.jump_failed(path)
+            return
+        if value(target.app, "AXFocusedUIElement") == field or go_to_folder_window(target) is not None:
+            if attempts:
+                self.owner.after(0.15, lambda: self.verify_jump(target, path, field, attempts - 1))
+            else:
+                self.jump_failed(path)
+            return
+        active = focused_target(current, True)
+        if active is None or active.element != target.element:
             self.jump_failed(path)
             return
         self.jumping = False
