@@ -97,6 +97,10 @@ Whenever Finder or an Open/Save dialog is active, SeekBar displays a floating se
 - **Broad compatibility**: Works with standard macOS Open/Save dialogs (including Column View), custom file pickers with recognizable file lists, and WPS Office local paths.
 - **Toggle anytime**: Turn off Finder integration (**也在 Finder 窗口下显示**) or the entire folder bar from the menu bar.
 
+## Community
+
+Thanks to the [LINUX DO](https://linux.do/) community for giving developers a place to share their work and exchange ideas.
+
 ## FAQ
 
 <details>
